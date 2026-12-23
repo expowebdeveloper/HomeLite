@@ -163,6 +163,8 @@ def generate_excel_report(properties, client_name):
             'Tags': ", ".join(prop.get('tags') or []),
             'SARDO Ref': prop.get('sardo_reference', 'N/A'),
             'Reference (with link to page source)': display_reference,
+            'Description': prop.get('description') or '',
+            'Features & Facilities': ", ".join(prop['features']) if isinstance(prop.get('features'), list) else (prop.get('features') or ''),
             'property_url': prop.get('property_url', '')
         }
         selected_property_data.append(row)
@@ -172,7 +174,7 @@ def generate_excel_report(properties, client_name):
         'Price', 'Location', 'Type', 'Beds', 'Baths',
         'Build (m²)', 'Plot (m²)', 'Source', 'Status', 
         'First Seen Date', 'Days on Market', 'Tags', 'SARDO Ref',
-        'Reference (with link to page source)'
+        'Reference (with link to page source)', 'Description', 'Features & Facilities'
     ]
     df_export = df[columns_order]
     

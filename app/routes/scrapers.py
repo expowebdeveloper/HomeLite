@@ -1,4 +1,4 @@
-﻿"""Scraper activity, log streaming and the status report."""
+"""Scraper activity, log streaming and the status report."""
 
 from app.repositories import DatabaseManager
 from flask import Blueprint, request, jsonify
@@ -28,7 +28,7 @@ def scrapers_activity():
     # Use only the source values that actually exist in `properties` — the legacy
     # aliases in SOURCE_NAME_MAPPING would otherwise show up as phantom duplicates
     # (e.g. both 'QuintaProperty' and 'QuintapropertyScraper' -> "Quinta").
-    reported = {r['source_name'] for r in data.get('runs', [])}
+    reported = set(data.get('reported_sources') or [r['source_name'] for r in data.get('runs', [])])
     data['never_reported'] = [
         {'source': s, 'display_source': display_source_name(s)}
         for s in db_manager.get_sources() if s not in reported
@@ -80,8 +80,97 @@ def status_report():
     # Attach friendly agent names for display
     for row in report.get('by_source', []):
         row['display_source'] = display_source_name(row['source'])
+    for row in report.get('sold_properties', []):
+        row['display_source'] = display_source_name(row.get('source'))
     for change in report.get('recent_changes', []):
         change['display_source'] = display_source_name(change.get('source'))
 
     report['scrape_runs'] = db_manager.get_scrape_runs(limit=10)
     return jsonify(report)
+
+
+@bp.route('/api/scrapers/run', methods=['POST'])
+@login_required
+@scraper_access_required
+def run_scraper_now():
+    """Trigger a single agency scraper manually (local/configured runner)."""
+    import os
+    import subprocess
+    if getattr(current_user, 'role', '') not in ('super_admin', 'sub_admin'):
+        return jsonify({'error': 'Forbidden: Admin access required to run scrapers.'}), 403
+
+    payload = request.json or {}
+    source_name = (payload.get('source_name') or '').strip()
+    if not source_name:
+        return jsonify({'error': 'source_name is required'}), 400
+
+    # Prevent duplicate simultaneous execution of the same agency
+    activity = db_manager.get_scraper_activity(limit=50)
+    for r in activity.get('runs', []):
+        if r.get('source_name') == source_name and r.get('live_status') == 'running':
+            return jsonify({'error': f'{source_name} is already running.'}), 409
+
+    scraper_class = 'QuintapropertyScraper' if source_name == 'QuintaProperty' else source_name
+    scraper_dir = os.getenv('SCRAPER_PRO_DIR') or os.path.abspath(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), '..', 'scraper-pro')
+    )
+    runner = os.path.join(scraper_dir, 'run_all_scrapers.py')
+    if not os.path.exists(runner):
+        return jsonify({'error': 'Scraper runner not found in configured SCRAPER_PRO_DIR.'}), 404
+
+    py_bin = os.path.join(scraper_dir, 'venv', 'bin', 'python')
+    if not os.path.exists(py_bin):
+        py_bin = 'python3'
+
+    subprocess.Popen(
+        [py_bin, runner, '--triggered-by', 'manual', '--scrapers', scraper_class],
+        cwd=scraper_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return jsonify({'status': 'started', 'source_name': source_name, 'scraper_class': scraper_class}), 202
+
+
+@bp.route('/api/scrapers/retry-failed', methods=['POST'])
+@login_required
+@scraper_access_required
+def retry_failed_scrapers():
+    """Retry all agencies whose latest run is failed/suspect (excluding running/completed)."""
+    import os
+    import subprocess
+    if getattr(current_user, 'role', '') not in ('super_admin', 'sub_admin'):
+        return jsonify({'error': 'Forbidden: Admin access required to retry scrapers.'}), 403
+
+    activity = db_manager.get_scraper_activity(limit=100)
+    latest_by_source = {}
+    for r in activity.get('runs', []):
+        src = r.get('source_name')
+        if src and src not in latest_by_source:
+            latest_by_source[src] = r
+
+    eligible = [
+        src for src, r in latest_by_source.items()
+        if r.get('live_status') in ('failed', 'suspect', 'stalled')
+    ]
+    if not eligible:
+        return jsonify({'status': 'noop', 'message': 'No failed scrapers eligible for retry.', 'retried': []}), 200
+
+    scraper_classes = ['QuintapropertyScraper' if s == 'QuintaProperty' else s for s in eligible]
+    scraper_dir = os.getenv('SCRAPER_PRO_DIR') or os.path.abspath(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), '..', 'scraper-pro')
+    )
+    runner = os.path.join(scraper_dir, 'run_all_scrapers.py')
+    if not os.path.exists(runner):
+        return jsonify({'error': 'Scraper runner not found in configured SCRAPER_PRO_DIR.'}), 404
+
+    py_bin = os.path.join(scraper_dir, 'venv', 'bin', 'python')
+    if not os.path.exists(py_bin):
+        py_bin = 'python3'
+
+    subprocess.Popen(
+        [py_bin, runner, '--triggered-by', 'manual', '--scrapers', *scraper_classes],
+        cwd=scraper_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return jsonify({'status': 'started', 'retried': eligible}), 202

@@ -216,9 +216,16 @@
                                         <th>Date Sold</th>
                                         <th>Agent</th>
                                         <th>Area / Location</th>
+                                        <th>Type</th>
+                                        <th class="num">Beds</th>
+                                        <th class="num">Build (M2)</th>
+                                        <th class="num">DOM</th>
+                                        <th>Tags</th>
+                                        <th>SARDO REF</th>
                                         <th>Property Reference</th>
                                         <th>Title</th>
                                         <th class="num">Sold Value (€)</th>
+                                        <th>Link to Property Page</th>
                                     </tr>
                                 </thead>
                                 <tbody id="sold-body"></tbody>
@@ -389,22 +396,45 @@
             const soldBody = document.getElementById('sold-body');
             const soldList = data.sold_properties || [];
             window.currentSoldProperties = soldList;
+            const calcSoldDOM = (firstSeen, soldAt) => {
+                if (!firstSeen || !soldAt) return '—';
+                const start = new Date(firstSeen);
+                const end = new Date(soldAt);
+                if (isNaN(start) || isNaN(end)) return '—';
+                return Math.max(0, Math.round((end - start) / 86400000));
+            };
+            const fmtBuild = (v) => {
+                if (v === null || v === undefined || v === '' || v === 'N/A' || v === 'None') return '—';
+                const n = Number(String(v).replace(/[^\d.]/g, ''));
+                return (!isNaN(n) && n > 0) ? Math.round(n).toLocaleString() : '—';
+            };
             if (soldBody) {
                 soldBody.innerHTML = soldList.length ? soldList.map(s => {
                     const val = s.price ? '€' + Number(s.price).toLocaleString() : '—';
+                    const agent = s.display_source || s.source || '—';
+                    const dom = calcSoldDOM(s.first_seen_at, s.sold_at);
+                    const tagsStr = Array.isArray(s.tags) && s.tags.length ? s.tags.join(', ') : '—';
+                    const linkCell = s.property_url && !String(s.property_url).startsWith('sardo://')
+                        ? `<a href="${s.property_url}" target="_blank" class="ref-link">View Listing</a>`
+                        : (s.property_url || '—');
                     return `
                     <tr>
                         <td>${fmtDate(s.sold_at)}</td>
-                        <td>${s.source || '—'}</td>
+                        <td>${agent}</td>
                         <td>${s.location || '—'}</td>
-                        <td>${s.property_url
-                            ? `<a href="${s.property_url}" target="_blank" class="ref-link">${s.reference || 'Link'}</a>`
-                            : (s.reference || '—')}</td>
+                        <td>${s.property_type || '—'}</td>
+                        <td class="num">${s.bedrooms && s.bedrooms !== 'N/A' ? s.bedrooms : '—'}</td>
+                        <td class="num">${fmtBuild(s.living_area)}</td>
+                        <td class="num">${dom}</td>
+                        <td style="max-width:180px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${tagsStr}">${tagsStr}</td>
+                        <td>${s.sardo_reference || '—'}</td>
+                        <td>${s.reference || '—'}</td>
                         <td style="max-width:250px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${s.title || ''}">${s.title || '—'}</td>
                         <td class="num" style="font-weight:700; color:#10b981;">${val}</td>
+                        <td>${linkCell}</td>
                     </tr>`;
                 }).join('')
-                : `<tr><td colspan="6" class="empty-cell">
+                : `<tr><td colspan="13" class="empty-cell">
                        <i class="fas fa-tag" style="font-size:32px; opacity:.3; display:block; margin-bottom:12px;"></i>
                        No properties sold within the selected date range.
                    </td></tr>`;
@@ -453,15 +483,27 @@
                 alert('No sold properties found in this date range to export.');
                 return;
             }
-            let csv = 'Date Sold,Agent,Area / Location,Reference,Title,Sold Value (EUR)\n';
+            const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+            let csv = 'Date Sold,Agent,Area / Location,Type,Beds,Build (M2),DOM,Tags,SARDO REF,Reference,Title,Sold Value (EUR),Link to Property Page\n';
             list.forEach(s => {
                 const dt = s.sold_at ? new Date(s.sold_at).toISOString().slice(0, 19).replace('T', ' ') : '';
-                const agent = `"${(s.source || '').replace(/"/g, '""')}"`;
-                const loc = `"${(s.location || '').replace(/"/g, '""')}"`;
-                const ref = `"${(s.reference || '').replace(/"/g, '""')}"`;
-                const title = `"${(s.title || '').replace(/"/g, '""')}"`;
+                const agent = q(s.display_source || s.source || '');
+                const loc = q(s.location || '');
+                const ptype = q(s.property_type || '');
+                const beds = q(s.bedrooms && s.bedrooms !== 'N/A' ? s.bedrooms : '');
+                const build = q(s.living_area && s.living_area !== 'N/A' ? s.living_area : '');
+                let dom = '';
+                if (s.first_seen_at && s.sold_at) {
+                    const d1 = new Date(s.first_seen_at), d2 = new Date(s.sold_at);
+                    if (!isNaN(d1) && !isNaN(d2)) dom = Math.max(0, Math.round((d2 - d1) / 86400000));
+                }
+                const tags = q(Array.isArray(s.tags) ? s.tags.join(', ') : '');
+                const sardoRef = q(s.sardo_reference || '');
+                const ref = q(s.reference || '');
+                const title = q(s.title || '');
                 const val = s.price || 0;
-                csv += `${dt},${agent},${loc},${ref},${title},${val}\n`;
+                const link = q(s.property_url || '');
+                csv += `${dt},${agent},${loc},${ptype},${beds},${build},${dom},${tags},${sardoRef},${ref},${title},${val},${link}\n`;
             });
             const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
             const link = document.createElement('a');

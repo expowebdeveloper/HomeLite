@@ -77,7 +77,7 @@ class ScrapersMixin:
                 SELECT p.source, h.new_status, COUNT(*) AS n
                 FROM property_status_history h
                 JOIN properties p ON p.id = h.property_id
-                WHERE 1=1 {history_clause}
+                WHERE h.previous_status IS DISTINCT FROM h.new_status {history_clause}
                 GROUP BY p.source, h.new_status
             """, history_params)
             moves = {}
@@ -118,7 +118,9 @@ class ScrapersMixin:
                     SELECT AVG(EXTRACT(EPOCH FROM (h.changed_at - p.first_seen_at)) / 86400.0) AS days
                     FROM property_status_history h
                     JOIN properties p ON p.id = h.property_id
-                    WHERE h.new_status = %s AND p.first_seen_at IS NOT NULL {history_clause}
+                    WHERE h.new_status = %s
+                      AND h.previous_status IS DISTINCT FROM h.new_status
+                      AND p.first_seen_at IS NOT NULL {history_clause}
                 """, [target] + history_params)
                 value = cursor.fetchone()['days']
                 report[key] = round(float(value), 1) if value is not None else None
@@ -129,7 +131,7 @@ class ScrapersMixin:
                        p.source, p.location, p.reference, p.property_url
                 FROM property_status_history h
                 JOIN properties p ON p.id = h.property_id
-                WHERE 1=1 {history_clause}
+                WHERE h.previous_status IS DISTINCT FROM h.new_status {history_clause}
                 ORDER BY h.changed_at DESC
                 LIMIT 100
             """, history_params)
@@ -139,18 +141,32 @@ class ScrapersMixin:
             sold_clause = ""
             sold_params = []
             if date_from:
-                sold_clause += " AND sold_at >= %s::timestamp"
+                sold_clause += " AND COALESCE(sold_at, status_last_changed_at) >= %s::timestamp"
                 sold_params.append(date_from)
             if date_to:
-                sold_clause += " AND sold_at < (%s::date + INTERVAL '1 day')"
+                sold_clause += " AND COALESCE(sold_at, status_last_changed_at) < (%s::date + INTERVAL '1 day')"
                 sold_params.append(date_to)
 
             try:
                 cursor.execute(f"""
-                    SELECT reference, title, price, location, source, sold_at, property_url
-                    FROM properties
-                    WHERE property_status = 'Sold' AND sold_at IS NOT NULL {sold_clause}
-                    ORDER BY sold_at DESC
+                    WITH ranked_props AS (
+                        SELECT id, reference, title, price, location, source,
+                               property_type, bedrooms, living_area, first_seen_at,
+                               COALESCE(tags, '{{}}') AS tags, source_type,
+                               COALESCE(sold_at, status_last_changed_at) AS effective_sold_at,
+                               sold_at, property_url, property_status,
+                               'SARDO' || (1099 + ROW_NUMBER() OVER(
+                                   ORDER BY COALESCE(source, ''), COALESCE(image_filename, '')
+                               )) AS sardo_reference
+                        FROM properties
+                    )
+                    SELECT id, reference, title, price, location, source,
+                           property_type, bedrooms, living_area, first_seen_at,
+                           tags, source_type, sardo_reference,
+                           effective_sold_at AS sold_at, property_url
+                    FROM ranked_props
+                    WHERE property_status = 'Sold' {sold_clause}
+                    ORDER BY effective_sold_at DESC NULLS LAST
                     LIMIT 500
                 """, sold_params)
                 report['sold_properties'] = [dict(r) for r in cursor.fetchall()]
@@ -254,6 +270,29 @@ class ScrapersMixin:
 
             cursor.execute("SELECT now() AS now;")
             server_time = cursor.fetchone()['now']
+
+            # All distinct sources that have ever reported a run (fixes never_reported)
+            cursor.execute("SELECT DISTINCT source_name FROM scrape_runs;")
+            reported_sources = [r['source_name'] for r in cursor.fetchall() if r.get('source_name')]
+
+            # Last 2 successful runs per source for Last Successful, Prev Count, and Variance %
+            cursor.execute("""
+                SELECT source_name, completed_at, properties_found
+                FROM (
+                    SELECT source_name, completed_at, properties_found,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY source_name
+                               ORDER BY completed_at DESC NULLS LAST, id DESC
+                           ) AS rn
+                    FROM scrape_runs
+                    WHERE run_status = 'completed' AND COALESCE(properties_found, 0) > 0
+                ) ranked
+                WHERE rn <= 2
+            """)
+            success_history = {}
+            for r in cursor.fetchall():
+                success_history.setdefault(r['source_name'], []).append(r)
+
             cursor.close()
 
             active = 0
@@ -309,7 +348,26 @@ class ScrapersMixin:
                     and r['live_status'] in ('completed', 'suspect')
                 )
 
-            return {'runs': rows, 'active_count': active, 'server_time': server_time}
+                hist = success_history.get(r['source_name'], [])
+                last_ok = hist[0] if len(hist) >= 1 else None
+                prev_ok = hist[1] if len(hist) >= 2 else None
+                r['last_successful_at'] = last_ok['completed_at'] if last_ok else None
+                r['last_successful_count'] = last_ok['properties_found'] if last_ok else None
+                r['previous_successful_count'] = prev_ok['properties_found'] if prev_ok else None
+                if last_ok and prev_ok and (prev_ok['properties_found'] or 0) > 0:
+                    r['variance_pct'] = round(
+                        ((last_ok['properties_found'] - prev_ok['properties_found']) / prev_ok['properties_found']) * 100,
+                        1,
+                    )
+                else:
+                    r['variance_pct'] = None
+
+            return {
+                'runs': rows,
+                'active_count': active,
+                'server_time': server_time,
+                'reported_sources': reported_sources,
+            }
 
         except Exception as e:
             logging.error(f"Error fetching scraper activity: {e}")
