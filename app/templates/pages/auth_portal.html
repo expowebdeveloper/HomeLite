@@ -680,9 +680,11 @@
                 startResendCooldown(data.retry_after);
                 showMsg('otp-error', data.error || 'Please wait before resending.');
             } else {
+                link.style.pointerEvents = 'auto';
                 showMsg('otp-error', data.error || 'Could not resend the code.');
             }
         } catch {
+            link.style.pointerEvents = 'auto';
             showMsg('otp-error', 'Network error. Please try again.');
         } finally {
             // Restore link text
